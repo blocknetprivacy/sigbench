@@ -1,4 +1,4 @@
-# Blocknet Faraday fork Bench 3
+# Blocknet Faraday SigBench 4
 
 Here is a simple explanation of what you're seeing and how it relates to the work that is
 being done in the background. In the bench, press I to see this text for the current section,
@@ -48,7 +48,9 @@ The proof picks the coin with two short selectors of 45 bits, one for each axis 
 They cross at one coin. The verifier adds up the whole set with the selectors still hidden, so it
 learns that some coin was opened, but not which one.
 
-The ML-KEM-768 note in each output is lattice-based. It lets the receiver find the coin.
+Each output carries a ciphertext that lets the receiver find the coin. SigBench 4 tests three
+schemes for it: HQC-128 and HQC-192 (code-based) and FrodoKEM-640-AES (plain lattice). This text
+screen uses HQC-128.
 
 ## Report
 

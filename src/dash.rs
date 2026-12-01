@@ -222,7 +222,7 @@ pub fn run(n_legacy: usize, n_new: usize, seed: u64) {
             println!("{}", r.txt);
             println!("{}", r.saved);
         }
-        None => println!("Bench 3 stopped before the end; no report was saved."),
+        None => println!("SigBench 4 stopped before the end; no report was saved."),
     }
     drop(worker);
 }

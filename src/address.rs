@@ -1,4 +1,4 @@
-use ml_kem::{DecapsulationKey, KeyExport, MlKem768, Seed};
+use vole::wire::{kem_keygen, Kem, KemKeys};
 use sha3::{Digest, Sha3_256};
 
 pub const NETWORK: &str = "blocknet";
@@ -7,7 +7,7 @@ pub const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32M: u32 = 0x2bc8_30a3;
 
 pub struct Wallet {
-    pub dk: DecapsulationKey<MlKem768>,
+    pub keys: KemKeys,
     pub kem_key: Vec<u8>,
     pub owner_key: [u8; 32],
     pub hash: [u8; 32],
@@ -110,14 +110,16 @@ pub fn key_hash(kem_key: &[u8], owner_key: &[u8; 32]) -> [u8; 32] {
 }
 
 pub fn wallet(seed: &[u8; 32]) -> Wallet {
-    let mut kem_seed = [0u8; 64];
-    kem_seed[..32].copy_from_slice(&Sha3_256::digest([b"kem".as_slice(), seed].concat()));
-    kem_seed[32..].copy_from_slice(&Sha3_256::digest([b"kem2".as_slice(), seed].concat()));
-    let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from(kem_seed));
-    let kem_key = dk.encapsulation_key().to_bytes().to_vec();
+    wallet_for(Kem::Hqc128, seed)
+}
+
+pub fn wallet_for(kem: Kem, seed: &[u8; 32]) -> Wallet {
+    let kem_seed: [u8; 32] = Sha3_256::digest([b"kem".as_slice(), seed].concat()).into();
+    let keys = kem_keygen(kem, &kem_seed);
+    let kem_key = keys.public_bytes.clone();
     let owner_key = vole::owner_key(&Sha3_256::digest([b"owner".as_slice(), seed].concat()));
     let hash = key_hash(&kem_key, &owner_key);
-    Wallet { address: encode(&hash), dk, kem_key, owner_key, hash }
+    Wallet { address: encode(&hash), keys, kem_key, owner_key, hash }
 }
 
 #[cfg(test)]
@@ -127,7 +129,7 @@ mod tests {
     #[test]
     fn real_address_is_58_chars_and_round_trips() {
         let w = wallet(&[7u8; 32]);
-        assert_eq!(w.kem_key.len(), 1184);
+        assert_eq!(w.kem_key.len(), 2241);
         assert_eq!(w.address.len(), LEN, "{}", w.address);
         assert_eq!(decode(&w.address), Some(w.hash));
         assert_eq!(key_hash(&w.kem_key, &w.owner_key), w.hash);

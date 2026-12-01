@@ -128,7 +128,7 @@ pub fn text(g: &Live) -> String {
     let (date, time) = utc_now();
     let q = |s: &str| format!("\"{}\"", s.replace('"', "'"));
     let _ = writeln!(t, "[bench]");
-    let _ = writeln!(t, "name = \"blocknet-bench3\"");
+    let _ = writeln!(t, "name = \"blocknet-faraday-sigbench4\"");
     let _ = writeln!(t, "version = {}", q(env!("CARGO_PKG_VERSION")));
     let _ = writeln!(t, "build = {}", q(if cfg!(debug_assertions) { "debug" } else { "release" }));
     let _ = writeln!(t, "time_utc = \"{date}T{time}Z\"");
@@ -169,23 +169,44 @@ pub fn text(g: &Live) -> String {
         let _ = writeln!(t, "check_ms = {{ min = {vmin:.2}, median = {vmed:.2}, p95 = {v95:.2}, max = {vmax:.2} }}");
         let _ = writeln!(t);
     }
-    if let Some(s) = &g.scan {
-        let _ = writeln!(t, "[scan]");
-        let _ = writeln!(t, "outputs = {}", s.marks.len());
-        let _ = writeln!(t, "ms = {:.2}", s.ms);
-        let _ = writeln!(t, "outputs_per_s = {:.0}", s.rate());
-        let _ = writeln!(t, "found = {}", s.mine);
-        let _ = writeln!(t, "expected = {}", s.expected);
-        let _ = writeln!(t, "false_tag_hits = {}", s.tag_only);
+    for (si, sc) in g.schemes.iter().enumerate() {
+        let name = q(sc.kem.name());
+        let _ = writeln!(t, "[scheme.{name}]");
+        let _ = writeln!(t, "nist_level = {}", sc.kem.level());
+        let _ = writeln!(t, "key_bytes = {}", sc.kem.key_bytes());
+        let _ = writeln!(t, "ciphertext_bytes = {}", sc.kem.ciphertext_bytes());
+        let _ = writeln!(t, "output_bytes = {}", sc.kem.output_bytes());
+        let _ = writeln!(t, "sends = {}", sc.sends);
+        let _ = writeln!(t, "seal_us_per_output = {:.1}", sc.seal_us());
+        let _ = writeln!(t, "tx_2x2_bytes = {}", sc.tx2_bytes);
         let _ = writeln!(t);
-    }
-    if let Some(b) = &g.block {
-        let _ = writeln!(t, "[block]");
-        let _ = writeln!(t, "tx = {}", b.txs.len());
-        let _ = writeln!(t, "bytes = {}", b.bytes);
-        let _ = writeln!(t, "check_ms = {:.1}", b.check_ms.unwrap_or(0.0));
-        let _ = writeln!(t, "pruned_bytes = {}", b.pruned);
-        let _ = writeln!(t);
+        if let Some(k) = g.kems.get(si) {
+            let _ = writeln!(t, "[scheme.{name}.open]");
+            let _ = writeln!(t, "opened = {}", k.opened);
+            let _ = writeln!(t, "encaps_us = {:.1}", k.encaps_us);
+            let _ = writeln!(t, "decaps_us = {:.1}", k.decaps_us);
+            let _ = writeln!(t, "decaps_per_s = {:.0}", k.rate());
+            let _ = writeln!(t);
+        }
+        if let Some(s) = g.scans.get(si) {
+            let _ = writeln!(t, "[scheme.{name}.scan]");
+            let _ = writeln!(t, "outputs = {}", s.marks.len());
+            let _ = writeln!(t, "ms = {:.2}", s.ms);
+            let _ = writeln!(t, "outputs_per_s = {:.0}", s.rate());
+            let _ = writeln!(t, "found = {}", s.mine);
+            let _ = writeln!(t, "expected = {}", s.expected);
+            let _ = writeln!(t, "false_tag_hits = {}", s.tag_only);
+            let _ = writeln!(t);
+        }
+        if let Some(b) = g.blocks.get(si) {
+            let _ = writeln!(t, "[scheme.{name}.block]");
+            let _ = writeln!(t, "tx = {}", b.txs.len());
+            let _ = writeln!(t, "bytes = {}", b.bytes);
+            let _ = writeln!(t, "check_ms = {:.1}", b.check_ms.unwrap_or(0.0));
+            let _ = writeln!(t, "pruned_bytes = {}", b.pruned);
+            let _ = writeln!(t, "pruned_ciphertext_bytes = {}", b.kept_bytes[pipeline::KEPT_CIPHERTEXT as usize]);
+            let _ = writeln!(t);
+        }
     }
     for r in &g.mine {
         let key = match r.place {
@@ -202,8 +223,9 @@ pub fn text(g: &Live) -> String {
         let _ = writeln!(t);
     }
     let _ = writeln!(t, "[checks]");
-    let _ = writeln!(t, "scan = {}", g.scan.as_ref().is_some_and(|s| s.ok));
-    let _ = writeln!(t, "block = {}", g.block.as_ref().is_some_and(|b| b.ok));
+    let _ = writeln!(t, "scan = {}", g.scans.len() == pipeline::SCHEMES && g.scans.iter().all(|s| s.ok));
+    let _ = writeln!(t, "kem = {}", g.kems.len() == pipeline::SCHEMES && g.kems.iter().all(|k| k.ok));
+    let _ = writeln!(t, "block = {}", g.blocks.len() == pipeline::SCHEMES && g.blocks.iter().all(|b| b.ok));
     let _ = writeln!(t, "gpu_matches_cpu = {}", g.mine.iter().all(|r| r.ok));
     if let Some(m) = peak_rss() {
         let _ = writeln!(t, "peak_rss_bytes = {m}");
@@ -215,7 +237,7 @@ pub fn write(g: &Live) -> ReportRes {
     let text = text(g);
     let (date, time) = utc_now();
     let dir = std::env::current_dir().unwrap_or_default().join("reports");
-    let path = dir.join(format!("blocknet-bench3-{date}-{}.toml", time.replace(':', "")));
+    let path = dir.join(format!("blocknet-faraday-sigbench4-{date}-{}.toml", time.replace(':', "")));
     let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &text));
     ReportRes { path: if saved.is_ok() { path.display().to_string() } else { String::new() } }
 }

@@ -16,7 +16,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  NAME: blocknet-bench3
+  NAME: blocknet-faraday-sigbench4
 
 jobs:
   linux-windows:

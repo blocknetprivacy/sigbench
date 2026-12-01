@@ -1,13 +1,15 @@
 [package]
 publish = false
 name = "vole"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 build = "build.rs"
 links = "fastpq_tx"
 
 [dependencies]
-ml-kem = "=0.3.2"
+hqc-kem = "=0.1.0-rc.0"
+frodo-kem = { version = "=0.1.0", default-features = false, features = ["frodo640aes", "serde", "std"] }
+rand = "0.10"
 sha3 = "0.10"
 
 [build-dependencies]

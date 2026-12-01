@@ -1,4 +1,6 @@
-pub const KEM_CIPHERTEXT_BYTES: usize = 1088;
+pub const KEM_CIPHERTEXT_BYTES: usize = 4433;
+pub const FRODO_640_KEY_BYTES: usize = 9616;
+pub const FRODO_640_CIPHERTEXT_BYTES: usize = 9752;
 
 pub const OUT_COMMITMENT_BYTES: usize = 80;
 pub const OUT_CIPHERTEXT_BYTES: usize = KEM_CIPHERTEXT_BYTES;
@@ -14,4 +16,4 @@ pub const SET_LOG2: u32 = 20;
 
 pub const SECURITY: &str = "128-bit (FAEST v2 AES-128, NIST category 1)";
 
-const _: () = assert!(OUT_TOTAL_BYTES == 1305);
+const _: () = assert!(OUT_TOTAL_BYTES == 4650);

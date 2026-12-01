@@ -283,7 +283,7 @@ pub struct Report {
 
 pub fn save_report(sections: Vec<(&'static str, Vec<(&'static str, String)>)>, note: &str, left: usize) -> Report {
     let stamp = cmd("date", &["+%Y-%m-%d %H:%M"]).unwrap_or_default();
-    let mut txt = format!("Blocknet Bench 3 results\n{stamp}\n");
+    let mut txt = format!("Blocknet Faraday SigBench 4 results\n{stamp}\n");
     if !note.is_empty() {
         txt.push_str(note);
         txt.push('\n');
@@ -296,7 +296,7 @@ pub fn save_report(sections: Vec<(&'static str, Vec<(&'static str, String)>)>, n
         }
     }
     let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into());
-    let file = format!("blocknet-bench3-{}.txt", stamp.replace([' ', ':'], "-"));
+    let file = format!("blocknet-faraday-sigbench4-{}.txt", stamp.replace([' ', ':'], "-"));
     let path = dir.join(file);
     let saved = match std::fs::write(&path, &txt) {
         Ok(()) => format!("Saved to {}", path.display()),
@@ -593,7 +593,7 @@ pub fn start_info(m: &crate::machine::Machine) -> Vec<(String, String)> {
         pair("cpu", format!("{}  ·  {} threads  ·  {} RAM", m.cpu, m.threads, m.ram())),
         pair("system", format!("{}  ·  {}  ·  {}", m.os, m.arch, m.simd_short())),
         pair("spend", "post-quantum zk-VOLEitH proof  ·  set of 2^20 coins  ·  128-bit security".into()),
-        pair("keys", "post-quantum ML-KEM-768 notes  ·  AES-128 owner keys and nullifiers".into()),
+        pair("keys", "post-quantum output encryption (HQC-128 here; also HQC-192, FrodoKEM-640-AES)  ·  AES-128 owner keys and nullifiers".into()),
         pair("block", "one proof per transaction  ·  no fold  ·  no trusted setup".into()),
     ]
 }

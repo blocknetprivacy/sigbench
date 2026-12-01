@@ -216,7 +216,7 @@ pub fn squeeze(cols: usize, rows: usize, t: f32, w: &Wallet) -> Grid {
 
     text_center(&mut g, 1, "Y O U R   A D D R E S S", pal::ink().s(fade));
     let sub = if t < lift_a {
-        "a real ML-KEM-768 key (1,184 bytes, blue) and a real owner key (32 bytes, pink), made just now"
+        "a real HQC-128 key (2,241 bytes, blue) and a real owner key (32 bytes, pink), made just now"
     } else if t < bang {
         "SHA3-256 pulls in every byte"
     } else if t < 8.3 {

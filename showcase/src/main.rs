@@ -11,13 +11,14 @@ mod text;
 #[allow(dead_code)]
 mod pow;
 
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, MutexGuard};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use pipeline::{AddrRes, Live, Shared, ETA, FIELD_H, FIELD_W, LIVE_STEPS, NSET, SEND_RUNS, SHAPES};
+use pipeline::{AddrRes, Live, Shared, ETA, FIELD_H, FIELD_W, LIVE_STEPS, NSET, SCHEMES, SEND_RUNS, SHAPES};
+use vole::wire::Kem;
 use text::{tr, zh};
-use vole::wire::Scan;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -29,7 +30,9 @@ const MAX_RECTS: usize = 60_000;
 const MAX_GLYPHS: usize = 4096;
 const DATA_TEX: u32 = 1024;
 
-const HOLD: [f32; LIVE_STEPS] = [14.0, 15.0, 8.0, 12.0, 26.0, 10.0, f32::INFINITY];
+const HOLD: [f32; LIVE_STEPS] = [14.0, 15.0, 9.0, 8.0, 9.0, 26.0, 10.0, f32::INFINITY];
+
+const BLOCK_SHOW: f32 = 13.0;
 
 const PACE: f32 = 0.7;
 
@@ -120,7 +123,14 @@ struct U {
     uvr: [f32; 4],
     logo: [f32; 4],
     tint: [f32; 4],
+    title: [f32; 4],
+    toggle: [f32; 4],
+    button: [f32; 4],
 }
+
+const TITLE_PARTICLES: u32 = 90_000;
+
+const TITLE_GLOW: u32 = 6_000;
 
 struct Frame {
     rects: Vec<Rect>,
@@ -130,6 +140,9 @@ struct Frame {
     image: Option<([f32; 4], [f32; 4], f32)>,
     quads: Vec<DataQuad>,
     logo: Option<[f32; 3]>,
+    title: Option<[f32; 4]>,
+    toggle: Option<[f32; 4]>,
+    button: Option<[f32; 4]>,
     hot: Vec<([f32; 4], Hot)>,
 }
 
@@ -138,6 +151,7 @@ enum Hot {
     Share,
     Lang(bool),
     Start,
+    Step(usize),
 }
 
 impl Frame {
@@ -263,26 +277,32 @@ fn layout(w: f32, h: f32, dpi: f32) -> Layout {
     Layout { w, h, s, x0: w * 0.30, y0: h * 0.12, x1: w * 0.95, y1: h * 0.84 }
 }
 
-fn overlay(f: &mut Frame, l: &Layout, step: usize, results: &[Option<String>], fps: f32) {
+fn overlay(f: &mut Frame, l: &Layout, step: usize, results: &[Option<String>], fps: f32, intro: f32, reached: usize) {
     let size = (BOARD * l.s).round();
     let (x, mut y) = ((24.0 * l.s).round(), (24.0 * l.s).round());
     for i in 0..LIVE_STEPS {
         let name = text::step(i);
         let on = i == step;
         let result = results.get(i).and_then(|r| r.as_deref());
+        let k = ph(intro - 0.2 - i as f32 * 0.14, 0.0, 0.45);
         let (num_c, name_c) = if on {
-            (lime(1.0), white(1.0))
+            (lime(k), white(k))
         } else if result.is_some() {
-            (gray(1.0), white(0.85))
+            (gray(k), white(0.85 * k))
         } else {
-            (dark(1.0), gray(0.7))
+            (dark(k), gray(0.7 * k))
         };
         f.text(x, y, size, &format!("{}", i + 1), num_c);
         f.text(x + f.adv * size * 2.0, y, size, name, name_c);
+        let mut end = x + f.adv * size * 2.0 + f.width(size, name);
         if let Some(r) = result {
             let ax = x + f.adv * size * 3.0 + f.width(size, name);
             f.text(ax, y, size, "->", gray(1.0));
             f.text(ax + f.adv * size * 3.0, y, size, r, lime(1.0));
+            end = ax + f.adv * size * 3.0 + f.width(size, r);
+        }
+        if i <= reached && i != step {
+            f.hot.push(([x - 6.0 * l.s, y - 3.0 * l.s, end - x + 12.0 * l.s, size * f.line + 6.0 * l.s], Hot::Step(i)));
         }
         y += size * f.line * 1.25;
     }
@@ -294,22 +314,23 @@ fn overlay(f: &mut Frame, l: &Layout, step: usize, results: &[Option<String>], f
     f.text(m, l.h - m - size * f.line, size * 0.85, &format!("{fps:.0} fps"), dark(1.0));
 }
 
+fn per_scheme<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
+    items.iter().map(f).collect::<Vec<_>>().join(" / ")
+}
+
+fn tight<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
+    items.iter().map(f).collect::<Vec<_>>().join("/")
+}
+
 fn results(live: &Live, address_shown: bool) -> Vec<Option<String>> {
     let two = &live.stats[0];
     vec![
-        live.addr.as_ref().filter(|_| address_shown).map(|a| format!("{}..{}", &a.wallet.address[..10], &a.wallet.address[a.wallet.address.len() - 8..])),
+        live.addr.as_ref().filter(|_| address_shown).map(|a| if zh() { format!("{} 个地址，各 {} 个字符", a.wallets.len(), a.wallets[0].address.len()) } else { format!("{} addresses of {} characters", a.wallets.len(), a.wallets[0].address.len()) }),
         live.set.as_ref().map(|s| if zh() { format!("{}，{:.1} 秒", group3(NSET as u64), s.ms / 1000.0) } else { format!("{} in {:.1} s", group3(NSET as u64), s.ms / 1000.0) }),
+        live.done(pipeline::KEMS).then(|| if live.kems.iter().all(|k| k.ok) { format!("{} ms", tight(&live.kems, |k| format!("{:.2}", k.decaps_us / 1000.0))) } else { tr("MISMATCH", "结果不一致").into() }),
         live.done(pipeline::SEND).then(|| if zh() { format!("2/2 {:.0} KB {:.0} 毫秒", two.proof_bytes as f64 / 1024.0, two.prove_ms()) } else { format!("2/2 {:.0} KB {:.0} ms", two.proof_bytes as f64 / 1024.0, two.prove_ms()) }),
-        live.scan.as_ref().map(|s| match (s.ok, zh()) {
-            (true, true) => format!("{}/秒，找到 {}", group3(s.rate() as u64), group3(s.mine as u64)),
-            (true, false) => format!("{}/s {} found", group3(s.rate() as u64), group3(s.mine as u64)),
-            (false, _) => tr("MISMATCH", "结果不一致").into(),
-        }),
-        live.block.as_ref().filter(|b| b.check_ms.is_some()).map(|b| match (b.ok, zh()) {
-            (true, true) => format!("每 2 MB {} 笔 2/2 交易", b.txs.len()),
-            (true, false) => format!("{} tx of 2/2 per 2 MB", b.txs.len()),
-            (false, _) => tr("REJECTED", "未通过验证").into(),
-        }),
+        live.done(pipeline::SCAN).then(|| if live.scans.iter().all(|s| s.ok) { format!("{}{}", tight(&live.scans, |s| group3(s.rate() as u64)), tr(" /s", " 个/秒")) } else { tr("MISMATCH", "结果不一致").into() }),
+        live.done(pipeline::BLOCK).then(|| if live.blocks.iter().all(|b| b.ok) { format!("{}{}", tight(&live.blocks, |b| b.txs.len().to_string()), tr(" tx per 2 MB", " 笔 / 2 MB")) } else { tr("REJECTED", "未通过验证").into() }),
         mining_result(live),
         live.report.as_ref().map(|r| if r.path.is_empty() { tr("not saved", "未保存").into() } else { tr("saved to reports/", "已保存到 reports/").into() }),
     ]
@@ -377,7 +398,7 @@ fn scene_mining(f: &mut Frame, l: &Layout, t: f32, live: &Live) {
     f.text(l.x0, y0, big, &count, lime(a));
     let after = l.x0 + f.width(big, &count) + 18.0 * l.s;
     if let Some(r) = cur {
-        f.text(after, y0 + big * f.line - mid * f.line * 2.1, mid, tr("BLAKE2b-512 hashes of this block's header", "次 BLAKE2b-512 哈希（本区块的区块头）"), white(a));
+        f.text(after, y0 + big * f.line - mid * f.line * 2.1, mid, &if zh() { format!("次 BLAKE2b-512 哈希（{} 区块的区块头）", Kem::ALL[0].name()) } else { format!("BLAKE2b-512 hashes of the {} block's header", Kem::ALL[0].name()) }, white(a));
         let place = if r.place == "GPU" { live.gpu.clone().unwrap_or_default() } else { text::cores(r.threads) };
         let status = if zh() { format!("{}   {}   最佳：{} 个前导零位", place, mhs(r.rate()), pow_zero_bits(&r.best[..32])) } else { format!("{}   {}   best {} zero bits", place, mhs(r.rate()), pow_zero_bits(&r.best[..32])) };
         f.text(after, y0 + big * f.line - mid * f.line * 1.0, mid, &status, gray(a));
@@ -450,42 +471,52 @@ fn scene_mining(f: &mut Frame, l: &Layout, t: f32, live: &Live) {
 fn scene_report(f: &mut Frame, l: &Layout, t: f32, live: &Live, r: &pipeline::ReportRes) {
     let name = (BODY * l.s).round();
     let detail = (LABEL * l.s).round();
-    let row_h = name * f.line + detail * f.line + 22.0 * l.s;
+    let row_h = name * f.line + detail * f.line + 14.0 * l.s;
     let mut rows: Vec<(String, String, String)> = Vec::new();
+    let names = Kem::ALL.map(|k| k.name()).join(" / ");
     if let Some(a) = &live.addr {
-        rows.push((text::step(0).into(), a.wallet.address.clone(), tr("58 characters, post-quantum", "58 个字符，抗量子").into()));
+        let v = if zh() { format!("{} 个地址，各 {} 个字符", a.wallets.len(), a.wallets[0].address.len()) } else { format!("{} addresses of {} characters, one for each scheme", a.wallets.len(), a.wallets[0].address.len()) };
+        let d = if zh() { format!("{names}   公钥 {} 字节", per_scheme(&a.wallets, |w| group3(w.kem_key.len() as u64))) } else { format!("{names}   key {} B", per_scheme(&a.wallets, |w| group3(w.kem_key.len() as u64))) };
+        rows.push((text::step(pipeline::ADDRESS).into(), v, d));
     }
     if let Some(s) = &live.set {
         let built = if zh() { format!("{} 个输出，用时 {:.1} 秒", group3(NSET as u64), s.ms / 1000.0) } else { format!("{} outputs built in {:.1} s", group3(NSET as u64), s.ms / 1000.0) };
-        rows.push((text::step(1).into(), built, text::cores(1)));
+        rows.push((text::step(pipeline::SET).into(), built, text::cores(1)));
+    }
+    if live.done(pipeline::KEMS) {
+        let v = if zh() { format!("打开一个输出：{} 毫秒", per_scheme(&live.kems, |k| format!("{:.2}", k.decaps_us / 1000.0))) } else { format!("{} ms to open one output", per_scheme(&live.kems, |k| format!("{:.2}", k.decaps_us / 1000.0))) };
+        let d = if zh() { format!("{names}   密文 {} 字节", per_scheme(&live.kems, |k| group3(k.ct_bytes as u64))) } else { format!("{names}   ciphertext {} B", per_scheme(&live.kems, |k| group3(k.ct_bytes as u64))) };
+        rows.push((text::step(pipeline::KEMS).into(), v, d));
     }
     let two = &live.stats[0];
     let (send_v, send_d) = if zh() {
-        (format!("2 输入 / 2 输出：证明 {}，生成 {:.0} 毫秒，验证 {:.0} 毫秒", kb(two.proof_bytes), two.prove_ms(), two.verify_ms()), format!("共 {} 笔交易完成证明与验证，单核", live.sends))
+        (format!("2 输入 / 2 输出：证明 {}，生成 {:.0} 毫秒，验证 {:.0} 毫秒", kb(two.proof_bytes), two.prove_ms(), two.verify_ms()), format!("共 {} 笔，每种方案 {} 笔   2/2 交易 {}", live.sends, pipeline::SENDS_PER_SCHEME, per_scheme(&live.schemes, |s| kb(s.tx2_bytes))))
     } else {
-        (format!("2 in / 2 out: {} proof, {:.0} ms to create, {:.0} ms to check", kb(two.proof_bytes), two.prove_ms(), two.verify_ms()), format!("{} sends proved and checked, one core", live.sends))
+        (format!("2 in / 2 out: {} proof, {:.0} ms to create, {:.0} ms to check", kb(two.proof_bytes), two.prove_ms(), two.verify_ms()), format!("{} sends, {} with each scheme   2/2 transaction {}", live.sends, pipeline::SENDS_PER_SCHEME, per_scheme(&live.schemes, |s| kb(s.tx2_bytes))))
     };
-    rows.push((text::step(2).into(), send_v, send_d));
-    if let Some(s) = &live.scan {
+    rows.push((text::step(pipeline::SEND).into(), send_v, send_d));
+    if live.done(pipeline::SCAN) {
+        let found: usize = live.scans.iter().map(|s| s.mine).sum();
+        let expected: usize = live.scans.iter().map(|s| s.expected).sum();
         let (v, d) = if zh() {
-            (format!("每秒 {} 个输出", group3(s.rate() as u64)), format!("找到 {} / {} 个，金额全部正确", group3(s.mine as u64), group3(s.expected as u64)))
+            (format!("每秒 {} 个输出", per_scheme(&live.scans, |s| group3(s.rate() as u64))), format!("{names}   找到 {} / {} 个，金额全部正确", group3(found as u64), group3(expected as u64)))
         } else {
-            (format!("{} outputs per second", group3(s.rate() as u64)), format!("found {} of {}, every amount correct", group3(s.mine as u64), group3(s.expected as u64)))
+            (format!("{} outputs per second", per_scheme(&live.scans, |s| group3(s.rate() as u64))), format!("{names}   found {} of {}, every amount correct", group3(found as u64), group3(expected as u64)))
         };
-        rows.push((text::step(3).into(), v, d));
+        rows.push((text::step(pipeline::SCAN).into(), v, d));
     }
-    if let Some(b) = &live.block {
+    if live.done(pipeline::BLOCK) {
         let (v, d) = if zh() {
-            (format!("每个 2 MB 区块 {} 笔交易", b.txs.len()), format!("验证用时 {:.1} 秒，修剪后 {}", b.check_ms.unwrap_or(0.0) / 1000.0, kb(b.pruned)))
+            (format!("每个 2 MB 区块 {} 笔交易", per_scheme(&live.blocks, |b| b.txs.len().to_string())), format!("{names}   修剪后 {}", per_scheme(&live.blocks, |b| kb(b.pruned))))
         } else {
-            (format!("{} transactions per 2 MB block", b.txs.len()), format!("checked in {:.1} s, {} after pruning", b.check_ms.unwrap_or(0.0) / 1000.0, kb(b.pruned)))
+            (format!("{} transactions per 2 MB block", per_scheme(&live.blocks, |b| b.txs.len().to_string())), format!("{names}   {} after pruning", per_scheme(&live.blocks, |b| kb(b.pruned))))
         };
-        rows.push((text::step(4).into(), v, d));
+        rows.push((text::step(pipeline::BLOCK).into(), v, d));
     }
     let rate = |p: &str| live.mine.iter().find(|m| m.place == p).map(|m| m.rate()).unwrap_or(0.0);
     let mining = if zh() { format!("GPU {}，全部核心 {}", mhs(rate("GPU")), mhs(rate("all cores"))) } else { format!("{} on the GPU, {} on all cores", mhs(rate("GPU")), mhs(rate("all cores"))) };
-    rows.push((text::step(5).into(), mining, "BLAKE2b-512".into()));
-    let pass = live.scan.as_ref().is_some_and(|s| s.ok) && live.block.as_ref().is_some_and(|b| b.ok) && live.mine.iter().all(|m| m.ok);
+    rows.push((text::step(pipeline::MINING).into(), mining, "BLAKE2b-512".into()));
+    let pass = live.scans.iter().all(|s| s.ok) && live.kems.iter().all(|k| k.ok) && live.blocks.iter().all(|b| b.ok) && live.mine.iter().all(|m| m.ok);
     for (i, (title, value, sub)) in rows.iter().enumerate() {
         let a = ph(t - i as f32 * 0.35, 0.0, 0.5);
         if a <= 0.0 {
@@ -493,7 +524,7 @@ fn scene_report(f: &mut Frame, l: &Layout, t: f32, live: &Live, r: &pipeline::Re
         }
         let y = l.y0 - 10.0 * l.s + i as f32 * row_h;
         f.text(l.x0, y, name, title, white(a));
-        let col_x = l.x0 + f.width(name, text::step(2)) + 28.0 * l.s;
+        let col_x = l.x0 + f.width(name, text::step(pipeline::SEND)) + 28.0 * l.s;
         f.text(col_x, y, name, value, lime(a));
         f.text(col_x, y + name * f.line + 4.0 * l.s, detail, sub, gray(a * 1.3));
     }
@@ -526,69 +557,53 @@ fn scene_report(f: &mut Frame, l: &Layout, t: f32, live: &Live, r: &pipeline::Re
 
 fn scene_title(f: &mut Frame, l: &Layout, t: f32) {
     let a = ph(t, 0.0, 0.8);
-    let big = (96.0 * l.s).round();
-    let word = "Blocknet";
-    let logo = (big * 0.95).round();
-    let gap = 28.0 * l.s;
-    let total = logo + gap + f.width(big, word);
-    let x = ((l.w - total) * 0.5).round();
-    let y = (l.h * 0.26).round() - 14.0 * l.s * (1.0 - ease(a));
-    f.logo = Some([x, y + (big * f.line - logo) * 0.5, logo]);
-    f.text(x + logo + gap, y, big, word, white(a));
+    f.logo = Some([-4.0 * l.w, -4.0 * l.h, 1.0]);
+    let big = (76.0 * l.s).round();
+    let sub = (19.0 * l.s).round();
     let body = (BODY * l.s).round();
-    let lines: [(&str, C); 4] = [
-        (tr("This is a benchmark.", "这是一个性能测试工具。"), white(1.0)),
-        (tr("It measures how the Faraday v2 circuits perform on this computer.", "它会测量 Faraday v2 电路在这台电脑上的运行表现。"), white(1.0)),
-        (tr("Your results help us plan the next stages of development.", "您的测试结果将帮助我们规划下一阶段的开发。"), white(1.0)),
-        (tr("It takes about 3 minutes. Every number is measured live on this machine.", "整个测试大约需要 3 分钟，所有数据均在本机实时测得。"), gray(1.4)),
-    ];
-    let mut ly = y + big * f.line + 48.0 * l.s;
-    for (i, (s, c)) in lines.iter().enumerate() {
-        let k = ph(t - 0.8 - i as f32 * 0.5, 0.0, 0.6);
-        let w = f.width(body, s);
-        f.text(((l.w - w) * 0.5).round(), ly, body, s, [c[0], c[1], c[2], c[3] * k]);
-        ly += body * f.line * 1.5;
-    }
-    let k = ph(t, 1.6, 2.2);
     let label_start = tr("Start", "开始");
-    let bw = f.width(body, label_start) + 64.0 * l.s;
-    let bh = body * f.line + 22.0 * l.s;
-    let bx0 = ((l.w - bw) * 0.5).round();
-    let by0 = ly + 24.0 * l.s;
-    let lw = 1.5 * l.s;
-    f.rect(bx0, by0, bw, bh, lime(k * 0.12));
-    f.rect(bx0, by0, bw, lw, lime(k));
-    f.rect(bx0, by0 + bh - lw, bw, lw, lime(k));
-    f.rect(bx0, by0, lw, bh, lime(k));
-    f.rect(bx0 + bw - lw, by0, lw, bh, lime(k));
-    f.text(bx0 + 32.0 * l.s, by0 + 11.0 * l.s, body, label_start, lime(k));
+    let (tw, th) = ((84.0 * l.s).round(), (28.0 * l.s).round());
+    let bw = (150.0 * l.s).round();
+    let bh = body * f.line + 26.0 * l.s;
+    let scale = l.h * 0.215;
+    let mark = scale * 0.92 * 2.0;
+    let gap = l.h * 0.16;
+    let left = (l.w - mark - gap - f.width(big, "Blocknet")) * 0.5;
+    f.title = Some([left + mark * 0.5, l.h * 0.5, scale, t]);
+    let x = (left + mark + gap).round();
+    let top = l.h * 0.5 - mark * 0.5;
+    let bottom = l.h * 0.5 + mark * 0.5;
+    let y = (top - big * 0.27).round();
+    f.text(x, y - 14.0 * l.s * (1.0 - ease(a)), big, "Blocknet", white(a));
+    f.text(x, y + big * f.line + 8.0 * l.s, sub, "Faraday SigBench 4", white(ph(t, 0.7, 1.3) * 0.85));
+    let k = ph(t, 1.2, 1.9);
+    let by = (bottom - bh).round();
+    f.button = Some([x, by, bw, bh]);
+    f.text(x + (bw - f.width(body, label_start)) * 0.5, by + 13.0 * l.s, body, label_start, [0.0, 0.0, 0.0, k]);
     if k > 0.5 {
-        f.hot.push(([bx0, by0, bw, bh], Hot::Start));
+        f.hot.push(([x, by, bw, bh], Hot::Start));
     }
-    let hint = tr("or press Enter", "或按回车键");
-    let hw = f.width((LABEL * l.s).round(), hint);
-    f.text(((l.w - hw) * 0.5).round(), by0 + bh + 10.0 * l.s, (LABEL * l.s).round(), hint, gray(k * 1.3));
-    let by = by0 + bh + 10.0 * l.s + LABEL * l.s * f.line;
-    let ly2 = by + 40.0 * l.s;
-    let opts = [("English", false), ("中文", true)];
-    let gap2 = 36.0 * l.s;
-    let total2: f32 = opts.iter().map(|o| f.width(body, o.0)).sum::<f32>() + gap2;
-    let mut bx = ((l.w - total2) * 0.5).round();
-    let ka = ph(t, 0.4, 1.0);
-    for (name, is_zh) in opts {
-        let w = f.width(body, name);
-        let on = zh() == is_zh;
-        f.text(bx, ly2, body, name, if on { lime(ka) } else { gray(ka * 1.3) });
-        if on {
-            f.rect(bx, ly2 + body * f.line + 2.0 * l.s, w, 1.5 * l.s, lime(ka));
-        }
-        f.hot.push(([bx - 8.0 * l.s, ly2 - 6.0 * l.s, w + 16.0 * l.s, body * f.line + 12.0 * l.s], Hot::Lang(is_zh)));
-        bx += w + gap2;
-    }
+    let margin = (24.0 * l.s).round();
+    let (tx, ty) = (l.w - margin - tw, l.h - margin - th);
+    f.toggle = Some([tx, ty, tw, th]);
+    f.hot.push(([tx, ty, tw * 0.5, th], Hot::Lang(false)));
+    f.hot.push(([tx + tw * 0.5, ty, tw * 0.5, th], Hot::Lang(true)));
 }
 
 fn col_dim(c: C) -> C {
     [c[0], c[1], c[2], c[3] * 0.55]
+}
+
+fn legend(f: &mut Frame, x: f32, y: f32, l: &Layout, before: &str, after: &str, a: f32) {
+    let size = (LABEL * l.s).round();
+    f.text(x, y, size, before, gray(a));
+    let sx = x + f.width(size, before);
+    f.rect(sx, y + 4.0 * l.s, 8.0 * l.s, 8.0 * l.s, lime(a));
+    f.text(sx + 12.0 * l.s, y, size, after, gray(a));
+}
+
+fn level_text(kem: Kem) -> String {
+    if zh() { format!("NIST {} 级", kem.level()) } else { format!("NIST level {}", kem.level()) }
 }
 
 fn label(f: &mut Frame, x: f32, y: f32, l: &Layout, s: &str, col: C) {
@@ -597,103 +612,109 @@ fn label(f: &mut Frame, x: f32, y: f32, l: &Layout, s: &str, col: C) {
 
 fn scene_address(f: &mut Frame, l: &Layout, t: f32, d: &AddrRes) {
     let fade = ph(t, 0.0, 0.25);
-    let cols = 128usize;
-    let rows = d.key_bits.len().div_ceil(cols);
-    let area_w = (l.x1 - l.x0) * 0.46;
-    let cell = (area_w / cols as f32).min((l.y1 - l.y0) / rows as f32).floor().max(2.0);
-    let mx = l.x0;
-    let my = l.y0;
-    let absorb = ph(t, 2.2, 5.6);
-    let total_states = d.trace.len();
-    let si = ((absorb * (total_states - 1) as f32) as usize).min(total_states - 1);
-    let absorbed_bits = ((si / 24) * 136 * 8) as f32 - 19.0 * 8.0;
-    let matrix_on = 1.0 - ph(t, 5.6, 6.2);
+    let cw = l.x1 - l.x0;
+    let gap = 36.0 * l.s;
+    let colw = (cw - 2.0 * gap) / SCHEMES as f32;
+    let head = (22.0 * l.s).round();
+    let small = (LABEL * l.s).round();
+    let body = (BODY * l.s).round();
+    let y_name = l.y0 - 10.0 * l.s;
+    let top = y_name + head * f.line + small * f.line * 2.0 + 14.0 * l.s;
+    let bottom = l.y1 + 40.0 * l.s;
+    let foot_h = small * f.line + 8.0 * l.s;
+    let sc = (colw / 64.0).floor().max(2.0);
+    let sdraw = if sc >= 3.0 { sc - 1.0 } else { sc };
+    let state_h = 25.0 * sc + small * f.line + 16.0 * l.s;
+    let bcols = 96usize;
+    let max_rows = d.wallets.iter().map(|w| (w.kem_key.len() + w.owner_key.len()).div_ceil(bcols)).max().unwrap_or(1);
+    let cell = (colw / bcols as f32).min((bottom - top - state_h - foot_h) / max_rows as f32).floor().max(2.0);
+    let draw = if cell >= 3.0 { cell - 1.0 } else { cell };
     let reveal = ph(t, 0.1, 1.9);
-    for (i, &b) in d.key_bits.iter().enumerate() {
-        let (cx, cy) = (i % cols, i / cols);
-        if cy as f32 > reveal * rows as f32 {
-            break;
-        }
-        let gone = (i as f32) < absorbed_bits;
-        let owner = i >= d.wallet.kem_key.len() * 8;
-        let a = if gone { 0.12 } else { 1.0 } * matrix_on * fade;
-        if b {
-            f.rect(mx + cx as f32 * cell, my + cy as f32 * cell, cell - 1.0, cell - 1.0, if owner { white(a) } else { white(a * 0.85) });
-        } else if owner {
-            f.rect(mx + cx as f32 * cell, my + cy as f32 * cell, cell - 1.0, cell - 1.0, dark(a));
-        }
-    }
-    if reveal > 0.0 && matrix_on > 0.0 {
-        label(f, mx, my - 16.0 * l.s, l, &if zh() { format!("ML-KEM-768 {} 字节   所有者密钥 {} 字节", d.wallet.kem_key.len(), d.wallet.owner_key.len()) } else { format!("ML-KEM-768  {} B   owner  {} B", d.wallet.kem_key.len(), d.wallet.owner_key.len()) }, gray(matrix_on * fade));
-    }
-    let sx = l.x0 + (l.x1 - l.x0) * 0.54;
-    let sw = (l.x1 - sx).min((l.y1 - l.y0) * 2.4);
-    let sc = (sw / 64.0).floor().max(2.0);
-    let sy = l.y0;
-    let state_on = ph(t, 2.0, 2.3) * (1.0 - ph(t, 6.6, 7.0));
-    if state_on > 0.0 {
-        let st = if t < 2.2 { [0u64; 25] } else { d.trace[si] };
-        let squeeze = ph(t, 5.6, 6.4);
-        for lane in 0..25 {
-            let keep = lane < 4;
-            let a = state_on * fade * if keep { 1.0 } else { 1.0 - squeeze };
-            if a <= 0.01 {
-                continue;
+    let absorb = ph(t, 2.2, 5.6);
+    let squeeze = ph(t, 5.6, 6.4);
+    let state_on = ph(t, 2.0, 2.3) * fade;
+    let matrix_on = 1.0 - ph(t, 5.6, 6.2);
+    let state_y = top + max_rows as f32 * cell + 12.0 * l.s;
+    legend(f, l.x0, y_name - 26.0 * l.s, l, tr("one key for each scheme, made just now   1 cell = 1 byte   ", "每种方案各一把刚生成的公钥   1 格 = 1 字节   "), tr("the owner key, the same in all three", "所有者密钥，三种方案相同"), fade * matrix_on);
+    label(f, l.x0, y_name - 26.0 * l.s, l, tr("each address is the SHA3-256 hash of its keys: 256 bits flow out as 58 characters", "每个地址都是其密钥的 SHA3-256 哈希：256 个比特流出，成为 58 个字符"), gray(fade * ph(t, 6.2, 6.8)));
+    for (i, w) in d.wallets.iter().enumerate() {
+        let x = l.x0 + i as f32 * (colw + gap);
+        f.text(x, y_name, head, w.keys.kem.name(), white(fade));
+        let sizes = if zh() { format!("公钥 {} 字节 + 所有者密钥 {} 字节", group3(w.kem_key.len() as u64), w.owner_key.len()) } else { format!("key {} B + owner key {} B", group3(w.kem_key.len() as u64), w.owner_key.len()) };
+        f.text(x, y_name + head * f.line + 2.0 * l.s, small, &sizes, gray(fade));
+        f.text(x, y_name + head * f.line + small * f.line + 4.0 * l.s, small, &level_text(w.keys.kem), gray(fade));
+        let trace = &d.traces[i];
+        let si = ((absorb * (trace.len() - 1) as f32) as usize).min(trace.len() - 1);
+        let absorbed = ((si / 24) * 136).saturating_sub(19);
+        let n = w.kem_key.len() + w.owner_key.len();
+        for k in 0..((reveal * n as f32) as usize).min(n) {
+            let owner = k >= w.kem_key.len();
+            let v = if owner { w.owner_key[k - w.kem_key.len()] } else { w.kem_key[k] };
+            let al = fade * matrix_on * (0.25 + 0.75 * v as f32 / 255.0) * if k < absorbed { 0.16 } else { 1.0 };
+            if al <= 0.0 {
+                break;
             }
-            let v = st[lane];
-            for bit in 0..64 {
-                if (v >> bit) & 1 == 1 {
-                    let col = if keep && squeeze > 0.0 { lime(a) } else { white(a) };
-                    f.rect(sx + bit as f32 * sc, sy + lane as f32 * sc * 1.6, sc - 1.0, sc * 1.6 - 1.0, col);
+            f.rect(x + (k % bcols) as f32 * cell, top + (k / bcols) as f32 * cell, draw, draw, if owner { lime(al) } else { white(al) });
+        }
+        if state_on > 0.0 {
+            let st = if t < 2.2 { [0u64; 25] } else { trace[si] };
+            for (lane, v) in st.iter().enumerate() {
+                let keep = lane < 4;
+                let a = state_on * if keep { 1.0 } else { 1.0 - squeeze * 0.85 };
+                for bit in 0..64 {
+                    if (v >> bit) & 1 == 1 {
+                        f.rect(x + bit as f32 * sc, state_y + lane as f32 * sc, sdraw, sdraw, if keep && squeeze > 0.0 { lime(a) } else { white(a) });
+                    }
                 }
             }
+            let blocks = trace.len() / 24;
+            let ly = state_y + 25.0 * sc + 4.0 * l.s;
+            let line = if zh() { format!("keccak-f[1600]  数据块 {}/{}  轮次 {}/24", si / 24 + 1, blocks, si % 24 + 1) } else { format!("keccak-f[1600]  block {}/{}  round {}/24", si / 24 + 1, blocks, si % 24 + 1) };
+            f.text(x, ly, small, &line, gray(state_on));
+            let grid_w = 64.0 * sc - (sc - sdraw);
+            f.rect(x, ly + small * f.line + 3.0 * l.s, grid_w, 2.0 * l.s, dark(state_on));
+            f.rect(x, ly + small * f.line + 3.0 * l.s, grid_w * absorb, 2.0 * l.s, white(state_on));
         }
-        let round = si % 24 + 1;
-        let block = si / 24 + 1;
-        label(f, sx, sy - 16.0 * l.s, l, &if zh() { format!("keccak-f[1600]  数据块 {block:>2}/{}  轮次 {round:>2}/24", total_states / 24) } else { format!("keccak-f[1600]  block {block:>2}/{}  round {round:>2}/24", total_states / 24) }, gray(state_on * fade));
-        let bar_y = sy + 25.0 * sc * 1.6 + 8.0 * l.s;
-        f.rect(sx, bar_y, sw, 2.0 * l.s, dark(state_on * fade));
-        f.rect(sx, bar_y, sw * absorb, 2.0 * l.s, white(state_on * fade));
     }
-
-    let enc = ph(t, 6.4, 7.6);
-    if enc > 0.0 {
-        let n = d.groups.len();
-        let size = ((l.x1 - l.x0) / (n as f32 * f.adv)).min(34.0 * l.s).floor();
-        let cw = f.adv * size;
-        let ax = l.x0 + ((l.x1 - l.x0) - n as f32 * cw) * 0.5;
-        let ay = l.y0 + (l.y1 - l.y0) * 0.62;
-        let bc = (cw * 0.42).floor().max(2.0);
-        let title = (size * 0.62).round();
-        let stack_top = ay - 5.0 * (bc + 2.0) - 6.0 * l.s;
-        f.text(ax, stack_top - title * f.line - 14.0 * l.s, title, tr("Blocknet Faraday Address", "Blocknet Faraday 地址"), white(fade * ph(t, 6.4, 6.9)));
-        for (i, &g) in d.groups.iter().enumerate() {
-            let check = i >= n - 6;
-            let k = ease((enc * (n as f32 + 12.0) - i as f32) / 12.0);
+    let name_w = f.width(body, Kem::Frodo640.name()) + 18.0 * l.s;
+    let cwd = f.adv * body;
+    let bc = (cwd * 0.42).floor().max(2.0);
+    let stack = 5.0 * (bc + 1.0);
+    let row_h = stack + 4.0 * l.s + body * f.line + 10.0 * l.s;
+    let rows_y = top + ((state_y - 12.0 * l.s - top) - SCHEMES as f32 * row_h).max(0.0) * 0.5;
+    for (i, w) in d.wallets.iter().enumerate() {
+        let enc = ph(t, 6.4 + i as f32 * 0.12, 7.5 + i as f32 * 0.12);
+        if enc <= 0.0 {
+            continue;
+        }
+        let n = w.address.len();
+        let cy = rows_y + i as f32 * row_h + stack + 4.0 * l.s;
+        let col_x = l.x0 + i as f32 * (colw + gap);
+        f.text(l.x0, cy, body, w.keys.kem.name(), white(fade * ph(t, 6.4, 6.9)));
+        let ax = l.x0 + name_w;
+        for (j, &g) in d.groups[i].iter().enumerate() {
+            let check = j >= n - 6;
+            let k = ease((enc * (n as f32 + 12.0) - j as f32) / 12.0);
             if k <= 0.0 {
                 continue;
             }
-            let src_x = sx + ((i * 5) % 64) as f32 * sc;
-            let src_y = sy + ((i * 5) / 64) as f32 * sc * 1.6;
+            let src_x = col_x + ((j * 5) % 64) as f32 * sc;
+            let src_y = state_y + ((j * 5) / 64) as f32 * sc;
             for b in 0..5 {
                 if (g >> (4 - b)) & 1 == 1 {
-                    let tx = ax + i as f32 * cw + (cw - bc) * 0.5;
-                    let ty = ay - (5 - b) as f32 * (bc + 2.0) - 6.0 * l.s;
-                    let x = src_x + (tx - src_x) * k;
-                    let y = src_y + (ty - src_y) * k;
-                    f.rect(x, y, bc, bc, if check { lime(fade) } else { white(fade) });
+                    let tx = ax + j as f32 * cwd + (cwd - bc) * 0.5;
+                    let ty = cy - (5 - b) as f32 * (bc + 1.0) - 4.0 * l.s;
+                    f.rect(src_x + (tx - src_x) * k, src_y + (ty - src_y) * k, bc, bc, if check { lime(fade) } else { white(fade) });
                 }
             }
-            let ch_on = ph(enc * (n as f32 + 12.0) - i as f32, 8.0, 12.0);
+            let ch_on = ph(enc * (n as f32 + 12.0) - j as f32, 8.0, 12.0);
             if ch_on > 0.0 {
-                let ch = d.wallet.address.as_bytes()[i] as char;
-                f.text(ax + i as f32 * cw, ay, size, &ch.to_string(), if check { lime(ch_on * fade) } else { white(ch_on * fade) });
+                f.text(ax + j as f32 * cwd, cy, body, &w.address[j..j + 1], if check { lime(ch_on * fade) } else { white(ch_on * fade) });
             }
         }
-        if t > 7.8 {
-            let a = ph(t, 7.8, 8.2) * fade;
-            label(f, ax, ay + size * f.line + 6.0 * l.s, l, &if zh() { format!("{} 个字符   256 位密钥哈希   30 位校验和", n) } else { format!("{} chars   256-bit key hash   30-bit checksum", n) }, gray(a));
-        }
+    }
+    if t > 7.8 {
+        legend(f, l.x0, bottom - small * f.line, l, tr("58 characters   256-bit key hash   one address for each scheme   ", "58 个字符   256 位密钥哈希   每种方案一个地址   "), tr("30-bit checksum", "30 位校验和"), ph(t, 7.8, 8.2) * fade);
     }
 }
 
@@ -742,15 +763,15 @@ fn scene_spend(f: &mut Frame, l: &Layout, t: f32, g: &Live) {
         (true, _, true) => format!("每秒 {:.1} 笔   已完成", rate),
         (true, _, false) => format!("{:.1} per second   done", rate),
         (false, true, _) => tr("starting", "正在开始").into(),
-        (false, false, true) => format!("每秒 {:.1} 笔   当前：{} 输入 / {} 输出", rate, SHAPES[k], SHAPES[k]),
-        (false, false, false) => format!("{:.1} per second   now: {} in / {} out", rate, SHAPES[k], SHAPES[k]),
+        (false, false, true) => format!("每秒 {:.1} 笔   当前：{}，{} 输入 / {} 输出", rate, g.schemes[g.scheme_now].kem.name(), SHAPES[k], SHAPES[k]),
+        (false, false, false) => format!("{:.1} per second   now: {}, {} in / {} out", rate, g.schemes[g.scheme_now].kem.name(), SHAPES[k], SHAPES[k]),
     };
     let bar_y = counter(f, l, a, g.sends, SEND_RUNS, tr("transactions proved and checked", "笔交易已完成证明与验证"), &status);
 
     let head = (24.0 * l.s).round();
     let num = (20.0 * l.s).round();
     let cy = bar_y + 34.0 * l.s;
-    let rows_h = (l.y1 + 40.0 * l.s - cy) / 4.4;
+    let rows_h = (l.y1 + 40.0 * l.s - cy) / 6.2;
     let max_size = g.stats.iter().map(|s| s.proof_bytes).max().unwrap_or(1).max(1) as f32;
     let max_ms = g.stats.iter().map(|s| s.prove_ms()).fold(1.0, f64::max) as f32;
     let c1 = l.x0;
@@ -785,8 +806,135 @@ fn scene_spend(f: &mut Frame, l: &Layout, t: f32, g: &Live) {
         label(f, c3 + pw + 8.0 * l.s, y - 2.0 * l.s, l, &format!("{:.1} ms", st.prove_ms()), lime(a));
         label(f, c3 + vw + 8.0 * l.s, y + bh - 1.0 * l.s, l, &format!("{:.1} ms", st.verify_ms()), gray(a));
     }
-    let foot = cy + 24.0 * l.s + 4.0 * rows_h;
+    let mut foot = cy + 24.0 * l.s + 4.0 * rows_h;
+    {
+        let small = (LABEL * l.s).round();
+        legend(f, c1, foot, l, tr("the last real output sent with each scheme, at true size   ", "每种方案最近发送的一个真实输出，按真实大小绘制   "), tr("ciphertext", "密文"), a);
+        let mut ry = foot + small * f.line + 6.0 * l.s;
+        let name_w = f.width(small, Kem::Frodo640.name()) + 14.0 * l.s;
+        let max_out = g.schemes.iter().map(|s| s.kem.output_bytes()).max().unwrap_or(1) as f32;
+        let bar_w = cw * 0.30;
+        let step = (2.0 * l.s).max(1.0);
+        let bh = 12.0 * l.s;
+        for (si, sc) in g.schemes.iter().enumerate() {
+            let now = si == g.scheme_now && !finished && g.sends > 0;
+            let out = &sc.last_output;
+            f.text(c1, ry, small, sc.kem.name(), if now { lime(a) } else if out.is_empty() { gray(a) } else { white(a) });
+            let bx = c1 + name_w;
+            let w = bar_w * sc.kem.output_bytes() as f32 / max_out;
+            if out.is_empty() {
+                f.rect(bx, ry + 2.0 * l.s, w, bh, dark(a));
+                f.text(bx + w + 10.0 * l.s, ry, small, &format!("{} B", group3(sc.kem.output_bytes() as u64)), gray(a));
+            } else {
+                let strips = ((w / step).floor() as usize).max(1);
+                let ct_from = vole::params::OUT_COMMITMENT_BYTES;
+                let ct_to = ct_from + sc.kem.ciphertext_bytes();
+                for j in 0..strips {
+                    let at = (j * out.len() / strips).min(out.len() - 1);
+                    let lum = 0.3 + 0.7 * (out[at] as f32 / 255.0);
+                    f.rect(bx + j as f32 * step, ry + 2.0 * l.s, step, bh, if at >= ct_from && at < ct_to { lime(a * lum) } else { white(a * lum) });
+                }
+                let info = if zh() {
+                    format!("{} 字节   2/2 交易 {}   加密 {:.2} 毫秒   {}/{}", group3(out.len() as u64), kb(sc.tx2_bytes), sc.seal_us() / 1000.0, sc.sends, pipeline::SENDS_PER_SCHEME)
+                } else {
+                    format!("{} B   2/2 tx {}   seal {:.2} ms   {}/{}", group3(out.len() as u64), kb(sc.tx2_bytes), sc.seal_us() / 1000.0, sc.sends, pipeline::SENDS_PER_SCHEME)
+                };
+                f.text(bx + w + 10.0 * l.s, ry, small, &info, if now { white(a) } else { gray(a * 1.3) });
+            }
+            ry += small * f.line + 9.0 * l.s;
+        }
+        foot = ry + 2.0 * l.s;
+    }
     label(f, c1, foot, l, tr("live on this machine   one core   every input a fresh coin in the 1,048,576-output set", "本机实时测量   单核   每个输入都是 1,048,576 个输出中的一枚新币"), gray(a));
+}
+
+fn scene_kems(f: &mut Frame, l: &Layout, t: f32, g: &Live, sh: &Shared) {
+    let a = ph(t, 0.0, 0.3);
+    let cw = l.x1 - l.x0;
+    let head = (22.0 * l.s).round();
+    let num = (18.0 * l.s).round();
+    let small = (LABEL * l.s).round();
+    let big = (54.0 * l.s).round();
+    let mid = (BODY * l.s).round();
+    let opened: Vec<usize> = (0..SCHEMES).map(|i| g.kems.get(i).map_or_else(|| sh.kem_opened[i].load(Relaxed), |r| r.opened)).collect();
+    let done = g.kems.len() == SCHEMES;
+    let progress = if done { 1.0 } else { sh.kem_progress.load(Relaxed) as f32 / 1000.0 };
+    let y0 = l.y0 - 10.0 * l.s;
+    let total = group3(opened.iter().sum::<usize>() as u64);
+    f.text(l.x0, y0, big, &total, lime(a));
+    let after = l.x0 + f.width(big, &total) + 18.0 * l.s;
+    f.text(after, y0 + big * f.line - mid * f.line * 2.1, mid, tr("ciphertexts opened, live", "个密文已打开（实时）"), white(a));
+    let status = if zh() { format!("三种方案在同一个核心上轮流运行，每次 {} 毫秒{}", pipeline::KEM_SLICE_MS, if done { "   已完成" } else { "" }) } else { format!("the three schemes take turns on one core, {} ms each{}", pipeline::KEM_SLICE_MS, if done { "   done" } else { "" }) };
+    f.text(after, y0 + big * f.line - mid * f.line, mid, &status, gray(a));
+    let bar_y = y0 + big * f.line + 10.0 * l.s;
+    f.rect(l.x0, bar_y, cw, 2.0 * l.s, dark(a));
+    f.rect(l.x0, bar_y, cw * progress, 2.0 * l.s, lime(a));
+    if g.kem_prep.is_empty() {
+        f.text(l.x0, bar_y + 34.0 * l.s, head, tr("making keys and sealing outputs", "正在生成密钥并加密输出"), white(a));
+        return;
+    }
+
+    let lanes_top = bar_y + 30.0 * l.s;
+    let lane_h = (l.y1 + 40.0 * l.s - lanes_top) / SCHEMES as f32;
+    let max_ct = g.kem_prep.iter().map(|p| p.cts[0].len()).max().unwrap_or(1) as f32;
+    let finish = opened.iter().copied().max().unwrap_or(0).max(1) as f32 / progress.max(0.02);
+    let step = (3.0 * l.s).round().max(2.0);
+    let amp = (lane_h * 0.17).min(30.0 * l.s);
+    let now = Instant::now();
+    for (i, p) in g.kem_prep.iter().enumerate() {
+        let top = lanes_top + i as f32 * lane_h;
+        let row = g.kems.get(i);
+        let shown = if row.is_some() { p.cts.len() - 1 } else { sh.kem_show[i].load(Relaxed).min(p.cts.len() - 1) };
+        let (ct, secret) = (&p.cts[shown], &p.secrets[shown]);
+        f.text(l.x0, top, head, p.name, white(a));
+        let fold = row.map_or(0.0, |r| ph(now.duration_since(r.done_at).as_secs_f32(), 0.6, 0.6 + (r.decaps_us as f32 / 1000.0).max(0.2)));
+        let sub = if fold >= 1.0 {
+            if zh() { format!("{}   共享密钥 {} 字节", level_text(p.kem), secret.len()) } else { format!("{}   {} B secret", level_text(p.kem), secret.len()) }
+        } else if zh() {
+            format!("{}   密文 {} 字节", level_text(p.kem), group3(ct.len() as u64))
+        } else {
+            format!("{}   {} B ciphertext", level_text(p.kem), group3(ct.len() as u64))
+        };
+        f.text(l.x0 + f.width(head, p.name) + 16.0 * l.s, top + (head - small) * f.line * 0.8, small, &sub, if fold >= 1.0 { lime(a) } else { gray(a) });
+
+        let wave_y = top + head * f.line + 8.0 * l.s + amp;
+        let lane_w = cw * ct.len() as f32 / max_ct;
+        let strips = ((lane_w / step).floor() as usize).max(1);
+        let keep = ((1.0 - ease(fold)) * strips as f32).ceil() as usize;
+        let lit = ((fold * secret.len() as f32).floor() as usize).min(secret.len());
+        f.rect(l.x0, wave_y, lane_w * (1.0 - ease(fold)).max(lit as f32 * step / lane_w), 1.0, dark(a));
+        for j in lit..keep {
+            let v = ct[(j * ct.len() / strips).min(ct.len() - 1)] as f32 / 255.0;
+            let h = (amp * (0.12 + 0.88 * v)).max(1.0);
+            f.rect(l.x0 + j as f32 * step, wave_y - h, step - 1.0, h * 2.0, white(a * (0.35 + 0.65 * v)));
+        }
+        for (j, &b) in secret.iter().enumerate().take(lit) {
+            let v = b as f32 / 255.0;
+            let h = (amp * (0.12 + 0.88 * v)).max(1.0);
+            f.rect(l.x0 + j as f32 * step, wave_y - h, step - 1.0, h * 2.0, lime(a * (0.5 + 0.5 * v)));
+        }
+
+        let track_y = wave_y + amp + 16.0 * l.s;
+        let pos = (opened[i] as f32 / finish).min(1.0);
+        f.rect(l.x0, track_y, cw, 1.0, dark(a));
+        let ticks = 20;
+        for k in 0..=ticks {
+            let x = l.x0 + cw * k as f32 / ticks as f32;
+            f.rect(x, track_y - if k % 5 == 0 { 5.0 * l.s } else { 2.0 * l.s }, 1.0, if k % 5 == 0 { 5.0 * l.s } else { 2.0 * l.s }, gray(a * 0.8));
+        }
+        let rx = l.x0 + cw * pos;
+        f.rect(l.x0, track_y - 1.0 * l.s, cw * pos, 3.0 * l.s, lime(a * 0.55));
+        f.rect(rx - 1.5 * l.s, track_y - 9.0 * l.s, 3.0 * l.s, 18.0 * l.s, lime(a));
+        let count = if zh() { format!("已打开 {}", group3(opened[i] as u64)) } else { format!("{} opened", group3(opened[i] as u64)) };
+        let cwid = f.width(num, &count);
+        let cx = if rx + 12.0 * l.s + cwid > l.x1 { rx - 12.0 * l.s - cwid } else { rx + 12.0 * l.s };
+        let ty = track_y + 10.0 * l.s;
+        f.text(cx, ty, num, &count, white(a));
+        if let Some(r) = row {
+            let line = if zh() { format!("每个输出 {:.2} 毫秒   每秒 {} 个", r.decaps_us / 1000.0, group3(r.rate() as u64)) } else { format!("{:.2} ms per output   {} per second", r.decaps_us / 1000.0, group3(r.rate() as u64)) };
+            f.text(l.x1 - f.width(num, &line), top + (head - num) * f.line * 0.8, num, &line, if r.ok { lime(a) } else { white(a) });
+        }
+    }
 }
 
 fn scene_set_build(f: &mut Frame, l: &Layout, t: f32, built: usize) {
@@ -794,32 +942,63 @@ fn scene_set_build(f: &mut Frame, l: &Layout, t: f32, built: usize) {
     counter(f, l, a, built, NSET, tr("outputs committed", "个输出已生成承诺"), tr("each a real coin: its own spend key, owner key and amount", "每个都是真实的币：各有自己的花费密钥、所有者密钥和金额"));
 }
 
-fn scene_scan(f: &mut Frame, l: &Layout, t: f32, s: &pipeline::ScanRes) {
+fn scene_scan(f: &mut Frame, l: &Layout, t: f32, scans: &[Arc<pipeline::ScanRes>], sh: &Shared) {
     let a = ph(t, 0.0, 0.3);
-    let status = if zh() { format!("每秒 {} 个输出   已排除 {} 个视图标签误匹配", group3(s.rate() as u64), s.tag_only) } else { format!("{} outputs/s   {} view-tag false hits rejected", group3(s.rate() as u64), s.tag_only) };
-    let bar_y = counter(f, l, a, s.mine, s.expected, tr("outputs found for this wallet", "个输出属于本钱包"), &status);
-    let n = s.marks.len();
+    let per = pipeline::COINS_PER_SCHEME;
+    let opened: Vec<usize> = sh.scan_opened.iter().map(|o| o.load(Relaxed).min(per)).collect();
+    let bar_y = if scans.len() == SCHEMES {
+        let found: usize = scans.iter().map(|s| s.mine).sum();
+        let expected: usize = scans.iter().map(|s| s.expected).sum();
+        let hits: usize = scans.iter().map(|s| s.tag_only).sum();
+        let status = if zh() { format!("三种方案均已扫描   已排除 {hits} 个视图标签误匹配") } else { format!("all three schemes scanned   {hits} view-tag false hits rejected") };
+        counter(f, l, a, found, expected, tr("outputs found for this wallet", "个输出属于本钱包"), &status)
+    } else {
+        let status = if zh() { format!("当前：{}   每个输出都用它自己的方案打开", Kem::ALL[scans.len()].name()) } else { format!("now: {}   each output is opened with its own scheme", Kem::ALL[scans.len()].name()) };
+        counter(f, l, a, opened.iter().sum(), per * SCHEMES, tr("outputs opened, live", "个输出已打开（实时）"), &status)
+    };
     let cw = l.x1 - l.x0;
-    let top = bar_y + 34.0 * l.s;
-    let h = l.y1 + 30.0 * l.s - top;
-    let cols = ((n as f32 * cw / h).sqrt().ceil() as usize).max(1);
-    let rows = n.div_ceil(cols);
-    let cell = (cw / cols as f32).min(h / rows as f32).floor().max(2.0);
-    let reveal = ph(t, 0.2, 2.6);
-    for (i, m) in s.marks.iter().enumerate() {
-        let (cx, cy) = (i % cols, i / cols);
-        let k = ph(reveal * (cols + rows) as f32 - (cx + cy) as f32, 0.0, 1.0);
-        if k <= 0.0 {
-            continue;
+    let gap = 36.0 * l.s;
+    let colw = (cw - 2.0 * gap) / SCHEMES as f32;
+    let head = (22.0 * l.s).round();
+    let num = (18.0 * l.s).round();
+    let small = (LABEL * l.s).round();
+    let y_name = bar_y + 28.0 * l.s;
+    let top = y_name + head * f.line + 8.0 * l.s;
+    let under = num * f.line + small * f.line * 2.0 + 22.0 * l.s;
+    let h = l.y1 + 40.0 * l.s - top - under;
+    let cols = ((per as f32 * colw / h).sqrt().ceil() as usize).max(1);
+    let rows = per.div_ceil(cols);
+    let cell = (colw / cols as f32).min(h / rows as f32).floor().max(2.0);
+    for (si, kem) in Kem::ALL.into_iter().enumerate() {
+        let x = l.x0 + si as f32 * (colw + gap);
+        let done = scans.get(si);
+        let running = si == scans.len();
+        f.text(x, y_name, head, kem.name(), if running { lime(a) } else if done.is_some() { white(a) } else { white(a * 0.5) });
+        for i in 0..per {
+            let col = if i == opened[si] && running {
+                white(a)
+            } else if i >= opened[si] {
+                dark(a * 0.35)
+            } else {
+                match sh.scan_marks[si * per + i].load(Relaxed) {
+                    pipeline::MARK_MINE => lime(a),
+                    pipeline::MARK_TAG_ONLY => gray(a),
+                    _ => dark(a),
+                }
+            };
+            f.rect(x + (i % cols) as f32 * cell, top + (i / cols) as f32 * cell, cell - 1.0, cell - 1.0, col);
         }
-        let col = match m {
-            Scan::Mine(_) => lime(a * k),
-            Scan::TagOnly => gray(a * k),
-            Scan::Skip => dark(a * k),
-        };
-        f.rect(l.x0 + cx as f32 * cell, top + cy as f32 * cell, cell - 1.0, cell - 1.0, col);
+        let ny = top + rows as f32 * cell + 8.0 * l.s;
+        match done {
+            Some(s) => {
+                f.text(x, ny, num, &if zh() { format!("每秒 {} 个输出", group3(s.rate() as u64)) } else { format!("{} outputs/s", group3(s.rate() as u64)) }, if s.ok { lime(a) } else { white(a) });
+                f.text(x, ny + num * f.line + 2.0 * l.s, small, &if zh() { format!("找到 {} / {} 个   {}", s.mine, s.expected, level_text(kem)) } else { format!("found {} of {}   {}", s.mine, s.expected, level_text(kem)) }, gray(a));
+            }
+            None if running => f.text(x, ny, num, &if zh() { format!("已打开 {} 个", opened[si]) } else { format!("{} opened", opened[si]) }, white(a)),
+            None => f.text(x, ny, num, tr("waiting", "等待中"), gray(a)),
+        }
     }
-    label(f, l.x0, top + rows as f32 * cell + 8.0 * l.s, l, &if zh() { format!("共 {} 个输出，来自 {} 笔交易，其中约一半发往另一个钱包", group3(n as u64), SEND_RUNS) } else { format!("{} outputs from {} transactions, half sent to another wallet", group3(n as u64), SEND_RUNS) }, gray(a));
+    label(f, l.x0, l.y1 + 40.0 * l.s - small * f.line, l, &if zh() { format!("每种方案 {} 个输出，来自 {} 笔交易；三种方案中发往本钱包的输出位置相同", group3(per as u64), pipeline::SENDS_PER_SCHEME) } else { format!("{} outputs for each scheme, from {} transactions; the same outputs go to this wallet in all three", group3(per as u64), pipeline::SENDS_PER_SCHEME) }, gray(a));
 }
 
 fn hash01(a: usize, b: usize) -> f32 {
@@ -836,14 +1015,41 @@ fn mb(v: f64) -> String {
 
 const BLOCK_MINUTES: [f64; 4] = [2.0, 3.0, 5.0, 10.0];
 
-fn scene_block(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeline::BlockRes) {
+fn scene_block(f: &mut Frame, l: &Layout, t: f32, blocks: &[pipeline::BlockRes]) {
+    let Some(b) = blocks.last() else {
+        return;
+    };
+    let now = Instant::now();
+    let local = now.duration_since(b.started_at).as_secs_f32();
+    let ready = b.done_at.map(|d| now.duration_since(d).as_secs_f32() * PACE);
+    block_view(f, l, t.min(local), ready, b, blocks);
+}
+
+fn block_view(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeline::BlockRes, all: &[pipeline::BlockRes]) {
     let a = ph(t, 0.0, 0.3);
     let status = match b.check_ms {
         Some(ms) if b.ok => if zh() { format!("{:.2} MB，验证用时 {:.2} 秒", b.bytes as f64 / 1048576.0, ms / 1000.0) } else { format!("{:.2} MB checked in {:.2} s", b.bytes as f64 / 1048576.0, ms / 1000.0) },
         Some(_) => tr("block rejected", "区块未通过验证").into(),
         None => tr("every proof, every nullifier, the tx root", "逐一验证每个证明、每个作废标识和交易根").into(),
     };
+    let status = format!("{}   {}", b.kem.name(), status);
     let bar_y = counter(f, l, a, b.checked, b.txs.len(), tr("transactions in one 2 MB block checked", "笔交易已验证（一个 2 MB 区块）"), &status);
+    {
+        let small = (LABEL * l.s).round();
+        let lx = l.x0 + (l.x1 - l.x0) * 0.66 + 40.0 * l.s;
+        let mut ly = l.y1 + 20.0 * l.s - (SCHEMES as f32 + 1.0) * (small * f.line + 4.0 * l.s);
+        label(f, lx, ly, l, tr("one 2 MB block each: transactions, stored size", "各一个 2 MB 区块：交易数、存储大小"), gray(a));
+        ly += small * f.line + 4.0 * l.s;
+        for (i, kem) in Kem::ALL.into_iter().enumerate() {
+            let line = match all.get(i).filter(|x| x.check_ms.is_some()) {
+                Some(x) if zh() => format!("{}   {} 笔   {}", kem.name(), x.txs.len(), mb(x.pruned as f64)),
+                Some(x) => format!("{}   {} tx   {}", kem.name(), x.txs.len(), mb(x.pruned as f64)),
+                None => kem.name().to_string(),
+            };
+            f.text(lx, ly, small, &line, if i + 1 == all.len() { lime(a) } else if i < all.len() { white(a) } else { gray(a * 0.8) });
+            ly += small * f.line + 4.0 * l.s;
+        }
+    }
 
     let p0 = 0.8;
     let col_lag = 0.035;
@@ -887,7 +1093,7 @@ fn scene_block(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeli
                 let off = vole::wire::HEADER_LEN + 4 + i * meta + k * pipeline::CELL;
                 let (tx_, ty_) = target((off / pipeline::CELL).min(n_target - 1));
                 let al = a * lum * (1.0 - packed);
-                let col = if since >= 0.0 { lime(al) } else { gray(al) };
+                let col = lime(al);
                 let (w, h) = (cw_ + (cs - cw_) * m, ch + (cs - ch) * m);
                 f.rect(x + (tx_ - x) * m, y + (ty_ - y) * m, w - 1.0, h - 1.0, col);
                 continue;
@@ -913,7 +1119,7 @@ fn scene_block(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeli
             }
             let rise = ease(gone) * ch * 3.0;
             let al = a * lum * (1.0 - gone);
-            let col = if checked { lime(al) } else { white(al * 0.85) };
+            let col = if checked { white(al) } else { gray(al) };
             f.rect(x, y - rise, cw_ - 1.0, (ch - 1.0) * (1.0 - gone * 0.5), col);
         }
     }
@@ -929,10 +1135,42 @@ fn scene_block(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeli
     }
 
     if packed > 0.0 {
+        let typed = if b.kept.is_empty() { 0.0 } else { ph(tt, 5.2, 5.9) };
         for (idx, &v) in b.pruned_cells.iter().enumerate() {
             let (px, py) = target(idx);
             let lum = 0.35 + 0.65 * (v as f32 / 255.0);
-            f.rect(px, py, cs - 1.0, cs - 1.0, lime(a * lum * packed));
+            f.rect(px, py, cs - 1.0, cs - 1.0, lime(a * lum * packed * (1.0 - typed)));
+        }
+        if typed > 0.0 {
+            let (sw, sh_) = (tcols as f32 * cs, trows as f32 * cs);
+            let rh = sh_ / b.kept.len() as f32;
+            let kind_col = |kind: u8, al: f32| match kind {
+                pipeline::KEPT_CIPHERTEXT => lime(al),
+                pipeline::KEPT_COMMITMENT => white(al),
+                pipeline::KEPT_MEMO => gray(al * 1.4),
+                _ => white(al * 0.4),
+            };
+            for (i, runs) in b.kept.iter().enumerate() {
+                let total: usize = runs.iter().map(|r| r.1).sum();
+                let grow = ph(tt - 5.2 - i as f32 * 0.012, 0.0, 0.5);
+                let mut at = 0usize;
+                for &(kind, len) in runs {
+                    let x0 = gx + sw * at as f32 / total as f32;
+                    let w = (sw * len as f32 / total as f32).max(1.0) * grow;
+                    f.rect(x0, top + i as f32 * rh, w, (rh - 1.0).max(1.0), kind_col(kind, a * typed));
+                    at += len;
+                }
+            }
+            let lx = gx + sw + 24.0 * l.s;
+            let small = (LABEL * l.s).round();
+            let mut yy = top + (sh_ - (30.0 * l.s).round() * f.line - 16.0 * l.s) * 0.5 + (30.0 * l.s).round() * f.line + 4.0 * l.s + small * f.line + 8.0 * l.s;
+            let names = [(pipeline::KEPT_CIPHERTEXT, tr("ciphertext", "密文")), (pipeline::KEPT_MEMO, tr("memos", "备注")), (pipeline::KEPT_COMMITMENT, tr("commitments", "承诺")), (pipeline::KEPT_OTHER, tr("all other fields", "其他字段"))];
+            for (kind, name) in names {
+                let bytes = b.kept_bytes[kind as usize];
+                f.rect(lx, yy + 3.0 * l.s, 8.0 * l.s, 8.0 * l.s, kind_col(kind, a * typed));
+                f.text(lx + 14.0 * l.s, yy, small, &format!("{name}   {}   {:.0}%", mb(bytes as f64), 100.0 * bytes as f64 / b.pruned.max(1) as f64), if kind == pipeline::KEPT_CIPHERTEXT { lime(a * typed) } else { gray(a * typed * 1.3) });
+                yy += small * f.line + 2.0 * l.s;
+            }
         }
         let lx = gx + tcols as f32 * cs + 24.0 * l.s;
         let big = (30.0 * l.s).round();
@@ -941,7 +1179,67 @@ fn scene_block(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeli
         label(f, lx, ly + big * f.line + 4.0 * l.s, l, &if zh() { format!("一个已存储区块   {} 笔交易", b.txs.len()) } else { format!("one stored block   {} transactions", b.txs.len()) }, gray(a * packed));
     }
 
-    if let (Some(check_ms), true) = (b.check_ms, tt > 4.0) {
+    let full = all.len() == SCHEMES && all.iter().all(|x| x.check_ms.is_some());
+    if full && tt > 4.0 {
+        let ty0 = top + trows as f32 * cs + 56.0 * l.s;
+        let rh = ((base + 30.0 * l.s - ty0) / (BLOCK_MINUTES.len() as f32 + 1.5)).max(26.0 * l.s);
+        let name = (15.0 * l.s).round();
+        let small = (LABEL * l.s).round();
+        let tones: [fn(f32) -> C; 3] = [lime, white, gray];
+        let boost = |i: usize| if i == 2 { 1.5 } else { 1.0 };
+        let ha = a * ph(tt, 4.0, 4.4);
+        let head = tr("transactions per hour at each block time   ", "不同出块时间下每小时可处理的交易数   ");
+        f.text(gx, ty0 - 22.0 * l.s, small, head, gray(ha));
+        let mut hx = gx + f.width(small, head);
+        for (i, x) in all.iter().enumerate() {
+            f.text(hx, ty0 - 22.0 * l.s, small, x.kem.name(), tones[i](ha * boost(i)));
+            hx += f.width(small, x.kem.name()) + 14.0 * l.s;
+        }
+        let bars_x = gx + 104.0 * l.s;
+        let bar_w = 200.0 * l.s;
+        let num_x = bars_x + bar_w + 12.0 * l.s;
+        let far_per_hour = 60.0 / pipeline::FARADAY_V1_BLOCK_MIN;
+        let far_tx_h = pipeline::FARADAY_V1_ONE_BUILDER_PER_BLOCK as f64 * far_per_hour;
+        let far_cap_h = pipeline::FARADAY_V1_CAP_PER_BLOCK as f64 * far_per_hour;
+        let max_tx_h = all.iter().map(|x| x.txs.len() as f64 * 60.0 / BLOCK_MINUTES[0]).fold(far_cap_h, f64::max) as f32;
+        for (r, &mins) in BLOCK_MINUTES.iter().enumerate() {
+            let appear = ph(tt - 4.2 - r as f32 * 0.35, 0.0, 0.4);
+            if appear <= 0.0 {
+                continue;
+            }
+            let y = ty0 + r as f32 * rh;
+            let per_hour = 60.0 / mins;
+            f.text(gx, y, name, &if zh() { format!("{mins:.0} 分钟") } else { format!("{mins:.0} min") }, white(a * appear));
+            let mut nx = num_x;
+            for (i, x) in all.iter().enumerate() {
+                let tx_h = x.txs.len() as f64 * per_hour;
+                f.rect(bars_x, y + 2.0 * l.s + i as f32 * 5.0 * l.s, bar_w * tx_h as f32 / max_tx_h * ease(appear), 4.0 * l.s, tones[i](a * appear * boost(i)));
+                let n = group3(tx_h.round() as u64);
+                f.text(nx, y, name, &n, tones[i](a * appear * boost(i)));
+                nx += f.width(name, &n);
+                if i + 1 < all.len() {
+                    f.text(nx, y, name, " / ", dark(a * appear * 2.0));
+                    nx += f.width(name, " / ");
+                }
+            }
+            f.text(nx, y, name, tr(" tx/h", " 笔/小时"), gray(a * appear * 1.3));
+            let sub = if zh() { format!("{:.0} 个区块   每小时存储 {}", per_hour, per_scheme(all, |x| mb(x.pruned as f64 * per_hour))) } else { format!("{:.0} blocks   stored per hour {}", per_hour, per_scheme(all, |x| mb(x.pruned as f64 * per_hour))) };
+            label(f, bars_x, y + 19.0 * l.s, l, &sub, gray(a * appear));
+        }
+        let y_old = ty0 + (BLOCK_MINUTES.len() as f32 + 0.5) * rh;
+        let appear = ph(tt, 5.6, 6.0);
+        f.rect(gx, y_old - 0.3 * rh, gw, 1.0 * l.s, dark(a * appear));
+        f.text(gx, y_old, name, "Faraday V1", gray(a * appear));
+        f.rect(bars_x, y_old + 3.0 * l.s, bar_w * far_cap_h as f32 / max_tx_h, 12.0 * l.s, dark(a * appear));
+        f.rect(bars_x, y_old + 3.0 * l.s, bar_w * far_tx_h as f32 / max_tx_h, 12.0 * l.s, gray(a * appear));
+        f.text(num_x, y_old, name, &if zh() { format!("{} 笔/小时", group3(far_tx_h.round() as u64)) } else { format!("{} tx/h", group3(far_tx_h.round() as u64)) }, white(a * appear));
+        let sub = if zh() {
+            format!("单个构建者每 {:.0} 分钟区块约 {} 笔   深色部分：每块上限 {} 笔", pipeline::FARADAY_V1_BLOCK_MIN, pipeline::FARADAY_V1_ONE_BUILDER_PER_BLOCK, pipeline::FARADAY_V1_CAP_PER_BLOCK)
+        } else {
+            format!("~{} tx per {:.0} min block, one builder   dark: cap of {} per block", pipeline::FARADAY_V1_ONE_BUILDER_PER_BLOCK, pipeline::FARADAY_V1_BLOCK_MIN, pipeline::FARADAY_V1_CAP_PER_BLOCK)
+        };
+        label(f, bars_x, y_old + 19.0 * l.s, l, &sub, gray(a * appear));
+    } else if let (Some(check_ms), true) = (b.check_ms, tt > 4.0) {
         let ty0 = top + trows as f32 * cs + 56.0 * l.s;
         let rows = BLOCK_MINUTES.len() + 1;
         let rh = ((base + 30.0 * l.s - ty0) / (rows as f32 + 0.5)).max(26.0 * l.s);
@@ -1029,12 +1327,12 @@ fn scene_block(f: &mut Frame, l: &Layout, t: f32, ready: Option<f32>, b: &pipeli
     let legend = a * (1.0 - ph(tt, 1.6, 2.4));
     if legend > 0.0 {
         let key = base + 16.0 * l.s;
-        f.rect(gx, key + 3.0 * l.s, 8.0 * l.s, 8.0 * l.s, gray(legend));
-        let fields = tr("inputs, outputs, fee", "输入、输出、手续费");
+        f.rect(gx, key + 3.0 * l.s, 8.0 * l.s, 8.0 * l.s, lime(legend));
+        let fields = tr("outputs, inputs, fee: kept", "输出、输入、手续费：保留");
         label(f, gx + 12.0 * l.s, key, l, fields, gray(legend));
         let k2 = gx + 12.0 * l.s + f.width((LABEL * l.s).round(), fields) + 24.0 * l.s;
-        f.rect(k2, key + 3.0 * l.s, 8.0 * l.s, 8.0 * l.s, white(legend));
-        let proof_word = tr("proof", "证明");
+        f.rect(k2, key + 3.0 * l.s, 8.0 * l.s, 8.0 * l.s, gray(legend));
+        let proof_word = tr("proof: pruned", "证明：修剪");
         label(f, k2 + 12.0 * l.s, key, l, proof_word, gray(legend));
         let k3 = k2 + 12.0 * l.s + f.width((LABEL * l.s).round(), proof_word) + 24.0 * l.s;
         label(f, k3, key, l, tr("1 cell = 1 KB of the real block", "1 格 = 真实区块中的 1 KB"), gray(legend));
@@ -1217,6 +1515,10 @@ struct Gpu {
     image_pipe: wgpu::RenderPipeline,
     glyph_pipe: wgpu::RenderPipeline,
     logo_pipe: wgpu::RenderPipeline,
+    title_pipe: wgpu::RenderPipeline,
+    clamp_pipe: wgpu::RenderPipeline,
+    toggle_pipe: wgpu::RenderPipeline,
+    button_pipe: wgpu::RenderPipeline,
     rect_buf: wgpu::Buffer,
     glyph_buf: wgpu::Buffer,
     atlas: (f32, f32, f32, f32, f32, f32, f32),
@@ -1371,10 +1673,46 @@ impl Gpu {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
         };
+        let least = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min };
+        let clamp_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fs_clamp"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_clamp"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_clamp"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState { color: least, alpha: least }), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let rect_pipe = mk("vs_rect", "fs_rect", &[Some(rect_layout)]);
         let image_pipe = mk("vs_image", "fs_image", &[]);
         let glyph_pipe = mk("vs_glyph", "fs_glyph", &[Some(glyph_layout)]);
         let logo_pipe = mk("vs_logo", "fs_logo", &[]);
+        let toggle_pipe = mk("vs_toggle", "fs_toggle", &[]);
+        let button_pipe = mk("vs_button", "fs_button", &[]);
+        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let title_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fs_title"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_title"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_title"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState { color: add, alpha: add }), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let quad_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<DataQuad>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -1388,7 +1726,7 @@ impl Gpu {
         let glyph_buf = buf(MAX_GLYPHS * std::mem::size_of::<Glyph>());
         let quad_buf = buf(16 * std::mem::size_of::<DataQuad>());
         let atlas = (atlas.cell.0 as f32, atlas.cell.1 as f32, atlas.cols as f32, aw as f32, ah as f32, atlas.adv, atlas.line);
-        Gpu { window, surface, device, queue, config, ubuf, bind, rect_pipe, image_pipe, glyph_pipe, logo_pipe, rect_buf, glyph_buf, atlas, data_pipe, quad_buf, field_tex, field_ready: false }
+        Gpu { window, surface, device, queue, config, ubuf, bind, rect_pipe, image_pipe, glyph_pipe, logo_pipe, title_pipe, clamp_pipe, toggle_pipe, button_pipe, rect_buf, glyph_buf, atlas, data_pipe, quad_buf, field_tex, field_ready: false }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -1400,7 +1738,8 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render(&mut self, view: usize, t: f32, tr: Option<f32>, live: &Live, built: usize, address_shown: bool, fps: f32, title: Option<f32>) -> Vec<([f32; 4], Hot)> {
+    #[allow(clippy::too_many_arguments)]
+    fn render(&mut self, view: usize, t: f32, tr: Option<f32>, live: &Live, built: usize, address_shown: bool, fps: f32, title: Option<f32>, sh: &Shared, intro: f32, reached: usize) -> Vec<([f32; 4], Hot)> {
         if !self.field_ready {
             if let Some(set) = &live.set {
                 self.queue.write_texture(
@@ -1423,7 +1762,7 @@ impl Gpu {
         let (w, h) = (self.config.width as f32, self.config.height as f32);
         let l = layout(w, h, self.window.scale_factor() as f32);
         let a = self.atlas;
-        let mut f = Frame { rects: Vec::with_capacity(16_384), glyphs: Vec::with_capacity(512), adv: a.5, line: a.6, image: None, quads: Vec::new(), logo: None, hot: Vec::new() };
+        let mut f = Frame { rects: Vec::with_capacity(16_384), glyphs: Vec::with_capacity(512), adv: a.5, line: a.6, image: None, quads: Vec::new(), logo: None, title: None, toggle: None, button: None, hot: Vec::new() };
         match (title, view) {
             (Some(tt), _) => scene_title(&mut f, &l, tt),
             (None, pipeline::ADDRESS) => {
@@ -1436,30 +1775,24 @@ impl Gpu {
                 _ => scene_set_build(&mut f, &l, t, built),
             },
             (None, pipeline::SEND) => scene_spend(&mut f, &l, t, live),
+            (None, pipeline::KEMS) => scene_kems(&mut f, &l, t, live, sh),
             (None, pipeline::MINING) => scene_mining(&mut f, &l, t, live),
             (None, pipeline::REPORT) => {
                 if let (Some(r), Some(tr)) = (&live.report, tr) {
                     scene_report(&mut f, &l, tr, live, r);
                 }
             }
-            (None, pipeline::SCAN) => {
-                if let (Some(s), Some(tr)) = (&live.scan, tr) {
-                    scene_scan(&mut f, &l, tr * PACE, s);
-                }
-            }
-            _ => {
-                if let Some(b) = &live.block {
-                    scene_block(&mut f, &l, t, tr.map(|x| x * PACE), b);
-                }
-            }
+            (None, pipeline::SCAN) => scene_scan(&mut f, &l, t, &live.scans, sh),
+            _ => scene_block(&mut f, &l, t, &live.blocks),
         }
         if title.is_none() {
             let results = results(live, address_shown);
-            overlay(&mut f, &l, view, &results, fps);
+            overlay(&mut f, &l, view, &results, fps, intro, reached);
         }
         let logo = (30.0 * l.s).round();
         let m = (24.0 * l.s).round();
-        let logo_u = f.logo.map_or([w - m - logo, h - m - logo, logo, 0.0], |g| [g[0], g[1], g[2], 0.0]);
+        let chinese = if zh() { 1.0 } else { 0.0 };
+        let logo_u = f.logo.map_or([w - m - logo, h - m - logo, logo, chinese], |g| [g[0], g[1], g[2], chinese]);
         let (img, uvr, tint) = f.image.unwrap_or(([0.0; 4], [0.0; 4], 0.0));
         let wc = white(1.0);
         let u = U {
@@ -1469,6 +1802,9 @@ impl Gpu {
             uvr,
             logo: logo_u,
             tint: [wc[0], wc[1], wc[2], tint],
+            title: f.title.unwrap_or([0.0; 4]),
+            toggle: f.toggle.unwrap_or([0.0; 4]),
+            button: f.button.unwrap_or([0.0; 4]),
         };
         self.queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
         if !f.rects.is_empty() {
@@ -1497,6 +1833,17 @@ impl Gpu {
                 multiview_mask: None,
             });
             p.set_bind_group(0, &self.bind, &[]);
+            if f.title.is_some() {
+                p.set_pipeline(&self.title_pipe);
+                p.draw(0..TITLE_PARTICLES * 6, 0..1);
+                p.draw(0..TITLE_GLOW * 6, 1..2);
+                p.set_pipeline(&self.clamp_pipe);
+                p.draw(0..6, 0..1);
+            }
+            if f.button.is_some() {
+                p.set_pipeline(&self.button_pipe);
+                p.draw(0..6, 0..1);
+            }
             if tint > 0.0 {
                 p.set_pipeline(&self.image_pipe);
                 p.draw(0..6, 0..1);
@@ -1518,6 +1865,10 @@ impl Gpu {
             }
             p.set_pipeline(&self.logo_pipe);
             p.draw(0..6, 0..1);
+            if f.toggle.is_some() {
+                p.set_pipeline(&self.toggle_pipe);
+                p.draw(0..6, 0..1);
+            }
         }
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
@@ -1539,6 +1890,7 @@ struct App {
     cursor: (f32, f32),
     last: Instant,
     fps: f32,
+    run_start: Instant,
 }
 
 fn open_external(target: &str, reveal: bool) {
@@ -1565,6 +1917,7 @@ impl App {
     fn end_title(&mut self) {
         self.title = false;
         self.view_start = Instant::now();
+        self.run_start = self.view_start;
         pipeline::allow(&self.shared, pipeline::ADDRESS);
     }
 
@@ -1583,7 +1936,7 @@ impl App {
         let t = now.duration_since(self.view_start).as_secs_f32();
         if self.title {
             if let Some(g) = &mut self.gpu {
-                self.hot = g.render(0, 0.0, None, &live, 0, false, self.fps, Some(t));
+                self.hot = g.render(0, 0.0, None, &live, 0, false, self.fps, Some(t), &shared, 0.0, 0);
             }
             return;
         }
@@ -1607,8 +1960,14 @@ impl App {
         }
         let advance = self.view == self.step && self.step + 1 < LIVE_STEPS && tr.is_some_and(|x| x >= HOLD[self.step]);
         let built = shared.set_built.load(std::sync::atomic::Ordering::Relaxed);
+        if self.step == pipeline::BLOCK {
+            let k = live.blocks.len();
+            if k > 0 && k < SCHEMES && live.blocks[k - 1].done_at.is_some_and(|d| now.duration_since(d).as_secs_f32() >= BLOCK_SHOW) {
+                shared.block_gate.fetch_max(k, Relaxed);
+            }
+        }
         if let Some(g) = &mut self.gpu {
-            self.hot = g.render(self.view, t, tr, &live, built, self.address_shown, self.fps, None);
+            self.hot = g.render(self.view, t, tr, &live, built, self.address_shown, self.fps, None, &shared, now.duration_since(self.run_start).as_secs_f32(), self.step);
         }
         drop(live);
         if advance {
@@ -1625,7 +1984,7 @@ impl ApplicationHandler for App {
         if self.gpu.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Blocknet Bench 3").with_inner_size(LogicalSize::new(1280.0, 720.0)).with_fullscreen(None);
+        let attrs = Window::default_attributes().with_title("Blocknet Faraday SigBench 4").with_inner_size(LogicalSize::new(1280.0, 720.0)).with_fullscreen(None);
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.gpu = Some(Gpu::new(window));
         self.view_start = Instant::now();
@@ -1677,6 +2036,11 @@ impl ApplicationHandler for App {
                 Some(Hot::Lang(z)) => text::set_zh(z),
                 Some(Hot::Start) if self.title => self.end_title(),
                 Some(Hot::Start) => {}
+                Some(Hot::Step(i)) if !self.title && i <= self.step => {
+                    self.view = i;
+                    self.view_start = Instant::now();
+                }
+                Some(Hot::Step(_)) => {}
                 None => {}
             },
             _ => {}
@@ -1696,6 +2060,6 @@ fn main() {
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let now = Instant::now();
-    let mut app = App { shared, gpu: None, step: 0, view: 0, view_start: now, ready_at: [None; LIVE_STEPS], address_shown: false, report_opened: false, title: true, hot: Vec::new(), cursor: (0.0, 0.0), last: now, fps: 60.0 };
+    let mut app = App { shared, gpu: None, step: 0, view: 0, view_start: now, ready_at: [None; LIVE_STEPS], address_shown: false, report_opened: false, title: true, hot: Vec::new(), cursor: (0.0, 0.0), last: now, fps: 60.0, run_start: now };
     event_loop.run_app(&mut app).expect("run");
 }

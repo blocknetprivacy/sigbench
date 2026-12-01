@@ -254,7 +254,7 @@ fn wire_panel(on: bool, r: &Report) {
         2usize.pow(vole::params::SET_LOG2),
         r.set_ms
     )));
-    lines.push(Seg::new(on).d("each output carries an ML-KEM-768 note (1,088 B) + 80 B commitment"));
+    lines.push(Seg::new(on).d("each output carries an HQC-128 ciphertext (4,433 B) + 80 B commitment"));
     println!("\n{}", panel(title, lines, on));
 }
 

@@ -18,7 +18,7 @@ pub fn tr(en: &'static str, zh_text: &'static str) -> &'static str {
     if zh() { zh_text } else { en }
 }
 
-const STEPS_ZH: [&str; 7] = ["地址", "匿名集", "发送交易", "钱包扫描", "区块", "挖矿", "报告"];
+const STEPS_ZH: [&str; 8] = ["地址", "匿名集", "输出加密", "发送交易", "钱包扫描", "区块", "挖矿", "报告"];
 
 pub fn step(i: usize) -> &'static str {
     if zh() { STEPS_ZH[i] } else { crate::pipeline::STEPS[i] }
